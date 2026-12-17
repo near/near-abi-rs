@@ -15,21 +15,22 @@ pub mod __private;
 // Keep in sync with SCHEMA_VERSION below.
 const SCHEMA_SEMVER: Version = Version {
     major: 0,
-    minor: 4,
+    minor: 5,
     patch: 0,
     pre: semver::Prerelease::EMPTY,
     build: semver::BuildMetadata::EMPTY,
 };
 
-/// Current version of the ABI schema format.
-pub const SCHEMA_VERSION: &str = "0.4.0";
+const LEGACY_SCHEMA_VERSION: &str = "0.4.0";
+
+/// Newest version of the ABI schema format this crate reads and writes.
+pub const SCHEMA_VERSION: &str = "0.5.0";
 
 /// Contract ABI.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "AbiRootRepr")]
 pub struct AbiRoot {
     /// Semver of the ABI schema format.
-    #[serde(deserialize_with = "ensure_current_version")]
     pub schema_version: String,
     /// Metadata information about the contract.
     pub metadata: AbiMetadata,
@@ -37,24 +38,86 @@ pub struct AbiRoot {
     pub body: AbiBody,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbiRootRepr {
+    #[serde(deserialize_with = "ensure_current_version")]
+    schema_version: String,
+    metadata: AbiMetadata,
+    body: AbiBody,
+}
+
+impl TryFrom<AbiRootRepr> for AbiRoot {
+    type Error = BodySchemaVersionError;
+
+    fn try_from(repr: AbiRootRepr) -> Result<Self, Self::Error> {
+        validate_body_schema_version(&repr.schema_version, &repr.body)?;
+        Ok(Self {
+            schema_version: repr.schema_version,
+            metadata: repr.metadata,
+            body: repr.body,
+        })
+    }
+}
+
+pub(crate) fn is_supported_schema_version(version: &Version) -> bool {
+    version.major == 0 && matches!(version.minor, 4 | 5)
+}
+
 fn ensure_current_version<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let unchecked = String::deserialize(d)?;
     let version = Version::parse(&unchecked)
         .map_err(|_| de::Error::custom("expected `schema_version` to be a valid semver value"))?;
-    if version.major != SCHEMA_SEMVER.major || version.minor != SCHEMA_SEMVER.minor {
+    if !is_supported_schema_version(&version) {
         if version < SCHEMA_SEMVER {
             return Err(de::Error::custom(format!(
-                "expected `schema_version` to be ~{}.{}, but got {}: consider re-generating your ABI file with a newer version of SDK and cargo-near",
-                SCHEMA_SEMVER.major, SCHEMA_SEMVER.minor, version
+                "expected `schema_version` to be ~0.4 or ~0.5, but got {}: consider re-generating your ABI file with a newer version of SDK and cargo-near",
+                version
             )));
         } else {
             return Err(de::Error::custom(format!(
-                "expected `schema_version` to be ~{}.{}, but got {}: consider upgrading near-abi to a newer version",
-                SCHEMA_SEMVER.major, SCHEMA_SEMVER.minor, version
+                "expected `schema_version` to be ~0.4 or ~0.5, but got {}: consider upgrading near-abi to a newer version",
+                version
             )));
         }
     }
     Ok(unchecked)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BodySchemaVersionError {
+    pub(crate) function: String,
+    pub(crate) schema_version: String,
+}
+
+impl std::fmt::Display for BodySchemaVersionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "function `{}` declares schema_version {}; body_schema requires schema_version 0.5",
+            self.function, self.schema_version
+        )
+    }
+}
+
+pub(crate) fn validate_body_schema_version(
+    schema_version: &str,
+    body: &AbiBody,
+) -> Result<(), BodySchemaVersionError> {
+    if Version::parse(schema_version).is_ok_and(|version| version.major == 0 && version.minor == 4)
+    {
+        if let Some(function) = body
+            .functions
+            .iter()
+            .find(|function| matches!(&function.params, AbiParameters::JsonBody { .. }))
+        {
+            return Err(BodySchemaVersionError {
+                function: function.name.clone(),
+                schema_version: schema_version.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, Default, JsonSchema)]
@@ -98,6 +161,21 @@ pub struct AbiBody {
     pub functions: Vec<AbiFunction>,
     /// Root JSON Schema containing all types referenced in the functions.
     pub root_schema: RootSchema,
+}
+
+impl AbiBody {
+    /// Returns the schema version required to represent this body.
+    pub fn required_schema_version(&self) -> &'static str {
+        if self
+            .functions
+            .iter()
+            .any(|function| matches!(&function.params, AbiParameters::JsonBody { .. }))
+        {
+            SCHEMA_VERSION
+        } else {
+            LEGACY_SCHEMA_VERSION
+        }
+    }
 }
 
 /// ABI of a single function.
@@ -153,13 +231,90 @@ pub enum AbiFunctionModifier {
 }
 
 /// A list of function parameters sharing the same serialization type.
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, JsonSchema)]
-#[serde(tag = "serialization_type")]
-#[serde(rename_all = "lowercase")]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(from = "AbiParametersRepr", into = "AbiParametersRepr")]
 pub enum AbiParameters {
+    Json {
+        args: Vec<AbiJsonParameter>,
+    },
+    JsonBody {
+        /// The schema of the entire JSON input, which callers serialize directly without wrapping
+        /// it in named args.
+        body_schema: Schema,
+    },
+    Borsh {
+        args: Vec<AbiBorshParameter>,
+    },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    untagged,
+    expecting = "JSON params with exactly one of `args` or `body_schema`, or Borsh params with `args`"
+)]
+enum AbiParametersRepr {
+    Named(NamedParameters),
+    Body(BodyParameters),
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "serialization_type",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AbiNamedParameters")]
+enum NamedParameters {
     Json { args: Vec<AbiJsonParameter> },
     Borsh { args: Vec<AbiBorshParameter> },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "serialization_type",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AbiBodyParameters")]
+enum BodyParameters {
+    Json { body_schema: Schema },
+}
+
+impl From<AbiParametersRepr> for AbiParameters {
+    fn from(repr: AbiParametersRepr) -> Self {
+        match repr {
+            AbiParametersRepr::Named(NamedParameters::Json { args }) => Self::Json { args },
+            AbiParametersRepr::Named(NamedParameters::Borsh { args }) => Self::Borsh { args },
+            AbiParametersRepr::Body(BodyParameters::Json { body_schema }) => {
+                Self::JsonBody { body_schema }
+            }
+        }
+    }
+}
+
+impl From<AbiParameters> for AbiParametersRepr {
+    fn from(parameters: AbiParameters) -> Self {
+        match parameters {
+            AbiParameters::Json { args } => Self::Named(NamedParameters::Json { args }),
+            AbiParameters::JsonBody { body_schema } => {
+                Self::Body(BodyParameters::Json { body_schema })
+            }
+            AbiParameters::Borsh { args } => Self::Named(NamedParameters::Borsh { args }),
+        }
+    }
+}
+
+impl JsonSchema for AbiParameters {
+    fn schema_name() -> String {
+        "AbiParameters".to_string()
+    }
+
+    fn json_schema(schema_gen: &mut schemars::r#gen::SchemaGenerator) -> Schema {
+        let mut schema_object = AbiParametersRepr::json_schema(schema_gen).into_object();
+        schema_object.metadata().description =
+            Some("A list of function parameters sharing the same serialization type.".to_string());
+        schema_object.into()
+    }
 }
 
 impl Default for AbiParameters {
@@ -174,6 +329,7 @@ impl AbiParameters {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Json { args } => args.is_empty(),
+            Self::JsonBody { .. } => false,
             Self::Borsh { args } => args.is_empty(),
         }
     }
@@ -478,6 +634,19 @@ mod tests {
         definitions
     }
 
+    fn test_function(name: &str, params: AbiParameters) -> AbiFunction {
+        AbiFunction {
+            name: name.to_string(),
+            doc: None,
+            kind: AbiFunctionKind::Call,
+            modifiers: Vec::new(),
+            params,
+            callbacks: Vec::new(),
+            callbacks_vec: None,
+            result: None,
+        }
+    }
+
     #[test]
     fn test_serde_abitype_borsh_array() {
         let abi_type = AbiType::Borsh {
@@ -767,7 +936,7 @@ mod tests {
         let err = serde_json::from_str::<AbiRoot>(json)
             .expect_err("Expected deserialization to fail due to schema version mismatch");
         assert!(err.to_string().contains(
-            "got 0.0.1: consider re-generating your ABI file with a newer version of SDK and cargo-near"
+            "expected `schema_version` to be ~0.4 or ~0.5, but got 0.0.1: consider re-generating your ABI file with a newer version of SDK and cargo-near"
         ));
     }
 
@@ -787,7 +956,31 @@ mod tests {
             .expect_err("Expected deserialization to fail due to schema version mismatch");
         assert!(
             err.to_string()
-                .contains("got 99.99.99: consider upgrading near-abi to a newer version")
+                .contains("expected `schema_version` to be ~0.4 or ~0.5, but got 99.99.99: consider upgrading near-abi to a newer version")
         );
+    }
+
+    #[test]
+    fn abi_body_required_schema_version_tracks_json_body() {
+        let named_body = AbiBody {
+            functions: vec![test_function(
+                "named",
+                AbiParameters::Json { args: Vec::new() },
+            )],
+            root_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        };
+        let body_schema_body = AbiBody {
+            functions: vec![test_function(
+                "whole_body",
+                AbiParameters::JsonBody {
+                    body_schema: serde_json::from_value(serde_json::json!({"type": "string"}))
+                        .unwrap(),
+                },
+            )],
+            root_schema: serde_json::from_value(serde_json::json!({})).unwrap(),
+        };
+        assert!(!body_schema_body.functions[0].params.is_empty());
+        assert_eq!(named_body.required_schema_version(), "0.4.0");
+        assert_eq!(body_schema_body.required_schema_version(), "0.5.0");
     }
 }

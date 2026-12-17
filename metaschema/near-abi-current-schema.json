@@ -3,6 +3,37 @@
   "title": "AbiRoot",
   "description": "Contract ABI.",
   "type": "object",
+  "if": {
+    "required": [
+      "schema_version"
+    ],
+    "properties": {
+      "schema_version": {
+        "pattern": "^0\\.4\\."
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "body": {
+        "properties": {
+          "functions": {
+            "items": {
+              "properties": {
+                "params": {
+                  "not": {
+                    "required": [
+                      "body_schema"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "required": [
     "body",
     "metadata",
@@ -57,6 +88,29 @@
         }
       },
       "additionalProperties": false
+    },
+    "AbiBodyParameters": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "body_schema",
+            "serialization_type"
+          ],
+          "properties": {
+            "body_schema": {
+              "$ref": "#/definitions/Schema"
+            },
+            "serialization_type": {
+              "type": "string",
+              "enum": [
+                "json"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "AbiBorshParameter": {
       "description": "Information about a single named Borsh function parameter.",
@@ -250,8 +304,7 @@
         }
       }
     },
-    "AbiParameters": {
-      "description": "A list of function parameters sharing the same serialization type.",
+    "AbiNamedParameters": {
       "oneOf": [
         {
           "type": "object",
@@ -296,6 +349,17 @@
             }
           },
           "additionalProperties": false
+        }
+      ]
+    },
+    "AbiParameters": {
+      "description": "A list of function parameters sharing the same serialization type.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AbiNamedParameters"
+        },
+        {
+          "$ref": "#/definitions/AbiBodyParameters"
         }
       ]
     },
