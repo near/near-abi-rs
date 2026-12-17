@@ -1,6 +1,6 @@
 use super::{
-    AbiBody, AbiFunction, AbiMetadata, AbiRoot, RootSchema, ensure_current_version,
-    validate_body_schema_version,
+    AbiBody, AbiFunction, AbiMetadata, AbiRoot, BodySchemaVersionError, RootSchema,
+    ensure_current_version, is_supported_schema_version, validate_body_schema_version,
 };
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -64,7 +64,7 @@ impl ChunkedAbiEntry {
 
         for entry in entries {
             let supported = Version::parse(&entry.schema_version)
-                .is_ok_and(|version| version.major == 0 && matches!(version.minor, 4 | 5));
+                .is_ok_and(|version| is_supported_schema_version(&version));
             if !supported {
                 unsupported_versions.insert(entry.schema_version.clone());
             }
@@ -163,10 +163,12 @@ impl fmt::Display for AbiCombineErrorKind {
             Self::BodySchemaRequiresSchemaVersion {
                 function,
                 schema_version,
-            } => write!(
+            } => fmt::Display::fmt(
+                &BodySchemaVersionError {
+                    function: function.clone(),
+                    schema_version: schema_version.clone(),
+                },
                 f,
-                "function `{}` declares schema_version {}; body_schema requires schema_version 0.5",
-                function, schema_version
             ),
         }
     }

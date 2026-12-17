@@ -64,11 +64,15 @@ impl<'de> Deserialize<'de> for AbiRoot {
     }
 }
 
+pub(crate) fn is_supported_schema_version(version: &Version) -> bool {
+    version.major == 0 && matches!(version.minor, 4 | 5)
+}
+
 fn ensure_current_version<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let unchecked = String::deserialize(d)?;
     let version = Version::parse(&unchecked)
         .map_err(|_| de::Error::custom("expected `schema_version` to be a valid semver value"))?;
-    if version.major != 0 || !matches!(version.minor, 4 | 5) {
+    if !is_supported_schema_version(&version) {
         if version < SCHEMA_SEMVER {
             return Err(de::Error::custom(format!(
                 "expected `schema_version` to be ~0.4 or ~0.5, but got {}: consider re-generating your ABI file with a newer version of SDK and cargo-near",
@@ -254,9 +258,7 @@ pub enum AbiParameters {
 )]
 enum AbiParametersRepr {
     Json {
-        #[serde(default)]
         args: Option<Vec<AbiJsonParameter>>,
-        #[serde(default)]
         body_schema: Option<Schema>,
     },
     Borsh {
