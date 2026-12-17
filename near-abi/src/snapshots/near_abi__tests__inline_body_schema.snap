@@ -1,0 +1,10 @@
+---
+source: near-abi/src/lib.rs
+expression: inline_serialized
+---
+{
+  "serialization_type": "json",
+  "body_schema": {
+    "type": "string"
+  }
+}

@@ -1,0 +1,10 @@
+---
+source: near-abi/src/lib.rs
+expression: reference_serialized
+---
+{
+  "serialization_type": "json",
+  "body_schema": {
+    "$ref": "#/definitions/Request"
+  }
+}

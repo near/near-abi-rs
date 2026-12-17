@@ -1,50 +1,78 @@
 use super::{
-    AbiBody, AbiFunction, AbiMetadata, AbiRoot, RootSchema, SCHEMA_VERSION, ensure_current_version,
+    AbiBody, AbiFunction, AbiMetadata, AbiRoot, RootSchema, ensure_current_version,
+    validate_body_schema_version,
 };
-use serde::{Deserialize, Serialize};
+use semver::Version;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Core ABI information, with schema version and identity hash.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ChunkedAbiEntry {
     /// Semver of the ABI schema format.
-    #[serde(deserialize_with = "ensure_current_version")]
     pub schema_version: String,
     #[serde(flatten)]
     pub body: AbiBody,
 }
 
+#[derive(Deserialize)]
+struct ChunkedAbiEntryRepr {
+    #[serde(deserialize_with = "ensure_current_version")]
+    schema_version: String,
+    #[serde(flatten)]
+    body: AbiBody,
+}
+
+impl<'de> Deserialize<'de> for ChunkedAbiEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let repr = ChunkedAbiEntryRepr::deserialize(deserializer)?;
+        validate_body_schema_version(&repr.schema_version, &repr.body)
+            .map_err(de::Error::custom)?;
+        Ok(Self {
+            schema_version: repr.schema_version,
+            body: repr.body,
+        })
+    }
+}
+
 impl ChunkedAbiEntry {
     pub fn new(functions: Vec<AbiFunction>, root_schema: RootSchema) -> ChunkedAbiEntry {
+        let body = AbiBody {
+            functions,
+            root_schema,
+        };
         Self {
-            schema_version: SCHEMA_VERSION.to_string(),
-            body: AbiBody {
-                functions,
-                root_schema,
-            },
+            schema_version: body.required_schema_version().to_string(),
+            body,
         }
     }
 
     pub fn combine<I: IntoIterator<Item = ChunkedAbiEntry>>(
         entries: I,
     ) -> Result<ChunkedAbiEntry, AbiCombineError> {
-        let mut schema_version = None;
         let mut functions = Vec::<AbiFunction>::new();
 
         let mut schema_gen = schemars::r#gen::SchemaGenerator::default();
         let definitions = schema_gen.definitions_mut();
 
-        let mut unexpected_versions = std::collections::BTreeSet::new();
+        let mut unsupported_versions = BTreeSet::new();
+        let mut body_schema_error = None;
 
         for entry in entries {
-            if let Some(ref schema_version) = schema_version {
-                // should probably only disallow major version mismatch
-                if schema_version != &entry.schema_version {
-                    unexpected_versions.insert(entry.schema_version.clone());
-                    continue;
+            let supported = Version::parse(&entry.schema_version)
+                .is_ok_and(|version| version.major == 0 && matches!(version.minor, 4 | 5));
+            if !supported {
+                unsupported_versions.insert(entry.schema_version.clone());
+            }
+            if body_schema_error.is_none() {
+                if let Err(error) = validate_body_schema_version(&entry.schema_version, &entry.body)
+                {
+                    body_schema_error = Some(error);
                 }
-            } else {
-                schema_version = Some(entry.schema_version);
             }
 
             // Update resulting JSON Schema
@@ -54,11 +82,19 @@ impl ChunkedAbiEntry {
             functions.extend(entry.body.functions);
         }
 
-        if !unexpected_versions.is_empty() {
+        if !unsupported_versions.is_empty() {
             return Err(AbiCombineError {
-                kind: AbiCombineErrorKind::SchemaVersionConflict {
-                    expected: schema_version.unwrap(),
-                    found: unexpected_versions.into_iter().collect(),
+                kind: AbiCombineErrorKind::UnsupportedSchemaVersion {
+                    found: unsupported_versions.into_iter().collect(),
+                },
+            });
+        }
+
+        if let Some(error) = body_schema_error {
+            return Err(AbiCombineError {
+                kind: AbiCombineErrorKind::BodySchemaRequiresSchemaVersion {
+                    function: error.function,
+                    schema_version: error.schema_version,
                 },
             });
         }
@@ -66,12 +102,13 @@ impl ChunkedAbiEntry {
         // Sort the function list for readability
         functions.sort_by(|x, y| x.name.cmp(&y.name));
 
+        let body = AbiBody {
+            functions,
+            root_schema: schema_gen.into_root_schema_for::<String>(),
+        };
         Ok(ChunkedAbiEntry {
-            schema_version: schema_version.unwrap(),
-            body: AbiBody {
-                functions,
-                root_schema: schema_gen.into_root_schema_for::<String>(),
-            },
+            schema_version: body.required_schema_version().to_string(),
+            body,
         })
     }
 
@@ -106,21 +143,31 @@ impl fmt::Display for AbiCombineError {
 #[derive(Eq, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AbiCombineErrorKind {
-    SchemaVersionConflict {
-        expected: String,
+    UnsupportedSchemaVersion {
         found: Vec<String>,
+    },
+    BodySchemaRequiresSchemaVersion {
+        function: String,
+        schema_version: String,
     },
 }
 
 impl fmt::Display for AbiCombineErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::SchemaVersionConflict { expected, found } => format!(
-                "ABI schema version conflict: expected {}, found {}",
-                expected,
+            Self::UnsupportedSchemaVersion { found } => write!(
+                f,
+                "unsupported ABI schema version(s): {}; supported versions are 0.4.x and 0.5.x; upgrade near-abi or regenerate the ABI",
                 found.join(", ")
-            )
-            .fmt(f),
+            ),
+            Self::BodySchemaRequiresSchemaVersion {
+                function,
+                schema_version,
+            } => write!(
+                f,
+                "function `{}` declares schema_version {}; body_schema requires schema_version 0.5",
+                function, schema_version
+            ),
         }
     }
 }

@@ -278,6 +278,25 @@
         {
           "type": "object",
           "required": [
+            "body_schema",
+            "serialization_type"
+          ],
+          "properties": {
+            "body_schema": {
+              "$ref": "#/definitions/Schema"
+            },
+            "serialization_type": {
+              "type": "string",
+              "enum": [
+                "json"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
             "args",
             "serialization_type"
           ],

@@ -38,6 +38,8 @@ This repo also contains meta [JSON Schemas](https://json-schema.org/) of ABI. Th
 
 Metaschemas describe the properties of ABI schema format and allow anyone to validate whether a JSON file is a valid NEAR ABI. For example, one could use an online validator like https://www.jsonschemavalidator.net/ or a library such as [ajv](https://github.com/ajv-validator/ajv).
 
+ABI schema 0.5 allows JSON parameters to use `body_schema` for the entire input body instead of named `args`. Tools continue emitting schema version 0.4.0 unless a method uses this form.
+
 ## Contributing
 
 If you are interested in contributing, please look at the [contributing guidelines](CONTRIBUTING.md).
