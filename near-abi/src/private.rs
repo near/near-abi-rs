@@ -3,12 +3,13 @@ use super::{
     ensure_current_version, is_supported_schema_version, validate_body_schema_version,
 };
 use semver::Version;
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 
 /// Core ABI information, with schema version and identity hash.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "ChunkedAbiEntryRepr")]
 pub struct ChunkedAbiEntry {
     /// Semver of the ABI schema format.
     pub schema_version: String,
@@ -24,14 +25,11 @@ struct ChunkedAbiEntryRepr {
     body: AbiBody,
 }
 
-impl<'de> Deserialize<'de> for ChunkedAbiEntry {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let repr = ChunkedAbiEntryRepr::deserialize(deserializer)?;
-        validate_body_schema_version(&repr.schema_version, &repr.body)
-            .map_err(de::Error::custom)?;
+impl TryFrom<ChunkedAbiEntryRepr> for ChunkedAbiEntry {
+    type Error = BodySchemaVersionError;
+
+    fn try_from(repr: ChunkedAbiEntryRepr) -> Result<Self, Self::Error> {
+        validate_body_schema_version(&repr.schema_version, &repr.body)?;
         Ok(Self {
             schema_version: repr.schema_version,
             body: repr.body,
@@ -60,6 +58,7 @@ impl ChunkedAbiEntry {
         let definitions = schema_gen.definitions_mut();
 
         let mut unsupported_versions = BTreeSet::new();
+        let mut conflicting_definitions = BTreeSet::new();
         let mut body_schema_error = None;
 
         for entry in entries {
@@ -76,6 +75,13 @@ impl ChunkedAbiEntry {
             }
 
             // Update resulting JSON Schema
+            for (name, incoming_schema) in &entry.body.root_schema.definitions {
+                if let Some(existing_schema) = definitions.get(name) {
+                    if existing_schema != incoming_schema {
+                        conflicting_definitions.insert(name.clone());
+                    }
+                }
+            }
             definitions.extend(entry.body.root_schema.definitions.to_owned());
 
             // Update resulting function list
@@ -96,6 +102,12 @@ impl ChunkedAbiEntry {
                     function: error.function,
                     schema_version: error.schema_version,
                 },
+            });
+        }
+
+        if let Some(name) = conflicting_definitions.into_iter().next() {
+            return Err(AbiCombineError {
+                kind: AbiCombineErrorKind::ConflictingDefinition { name },
             });
         }
 
@@ -150,6 +162,9 @@ pub enum AbiCombineErrorKind {
         function: String,
         schema_version: String,
     },
+    ConflictingDefinition {
+        name: String,
+    },
 }
 
 impl fmt::Display for AbiCombineErrorKind {
@@ -169,6 +184,10 @@ impl fmt::Display for AbiCombineErrorKind {
                     schema_version: schema_version.clone(),
                 },
                 f,
+            ),
+            Self::ConflictingDefinition { name } => write!(
+                f,
+                "ABI chunks define `{name}` differently; give the conflicting types distinct schema names"
             ),
         }
     }

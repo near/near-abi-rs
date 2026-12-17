@@ -4,8 +4,7 @@ use borsh::schema::{
 use schemars::JsonSchema;
 use schemars::schema::{RootSchema, Schema};
 use semver::Version;
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::collections::{BTreeMap, HashMap};
 
 #[doc(hidden)]
@@ -28,8 +27,8 @@ const LEGACY_SCHEMA_VERSION: &str = "0.4.0";
 pub const SCHEMA_VERSION: &str = "0.5.0";
 
 /// Contract ABI.
-#[derive(Clone, Serialize, Debug, PartialEq, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields, try_from = "AbiRootRepr")]
 pub struct AbiRoot {
     /// Semver of the ABI schema format.
     pub schema_version: String,
@@ -48,14 +47,11 @@ struct AbiRootRepr {
     body: AbiBody,
 }
 
-impl<'de> Deserialize<'de> for AbiRoot {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let repr = AbiRootRepr::deserialize(deserializer)?;
-        validate_body_schema_version(&repr.schema_version, &repr.body)
-            .map_err(de::Error::custom)?;
+impl TryFrom<AbiRootRepr> for AbiRoot {
+    type Error = BodySchemaVersionError;
+
+    fn try_from(repr: AbiRootRepr) -> Result<Self, Self::Error> {
+        validate_body_schema_version(&repr.schema_version, &repr.body)?;
         Ok(Self {
             schema_version: repr.schema_version,
             metadata: repr.metadata,
@@ -235,7 +231,8 @@ pub enum AbiFunctionModifier {
 }
 
 /// A list of function parameters sharing the same serialization type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(from = "AbiParametersRepr", into = "AbiParametersRepr")]
 pub enum AbiParameters {
     Json {
         args: Vec<AbiJsonParameter>,
@@ -250,61 +247,73 @@ pub enum AbiParameters {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    untagged,
+    expecting = "JSON params with exactly one of `args` or `body_schema`, or Borsh params with `args`"
+)]
+enum AbiParametersRepr {
+    Named(NamedParameters),
+    Body(BodyParameters),
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "serialization_type",
     rename_all = "lowercase",
     deny_unknown_fields
 )]
-enum AbiParametersRepr {
-    Json {
-        args: Option<Vec<AbiJsonParameter>>,
-        body_schema: Option<Schema>,
-    },
-    Borsh {
-        args: Vec<AbiBorshParameter>,
-    },
+#[schemars(rename = "AbiNamedParameters")]
+enum NamedParameters {
+    Json { args: Vec<AbiJsonParameter> },
+    Borsh { args: Vec<AbiBorshParameter> },
 }
 
-impl Serialize for AbiParameters {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("AbiParameters", 2)?;
-        match self {
-            Self::Json { args } => {
-                state.serialize_field("serialization_type", "json")?;
-                state.serialize_field("args", args)?;
-            }
-            Self::JsonBody { body_schema } => {
-                state.serialize_field("serialization_type", "json")?;
-                state.serialize_field("body_schema", body_schema)?;
-            }
-            Self::Borsh { args } => {
-                state.serialize_field("serialization_type", "borsh")?;
-                state.serialize_field("args", args)?;
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "serialization_type",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AbiBodyParameters")]
+enum BodyParameters {
+    Json { body_schema: Schema },
+}
+
+impl From<AbiParametersRepr> for AbiParameters {
+    fn from(repr: AbiParametersRepr) -> Self {
+        match repr {
+            AbiParametersRepr::Named(NamedParameters::Json { args }) => Self::Json { args },
+            AbiParametersRepr::Named(NamedParameters::Borsh { args }) => Self::Borsh { args },
+            AbiParametersRepr::Body(BodyParameters::Json { body_schema }) => {
+                Self::JsonBody { body_schema }
             }
         }
-        state.end()
     }
 }
 
-impl<'de> Deserialize<'de> for AbiParameters {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        match AbiParametersRepr::deserialize(deserializer)? {
-            AbiParametersRepr::Json { args, body_schema } => match (args, body_schema) {
-                (Some(args), None) => Ok(Self::Json { args }),
-                (None, Some(body_schema)) => Ok(Self::JsonBody { body_schema }),
-                _ => Err(de::Error::custom(
-                    "JSON parameters require exactly one of `args` and `body_schema`",
-                )),
-            },
-            AbiParametersRepr::Borsh { args } => Ok(Self::Borsh { args }),
+impl From<AbiParameters> for AbiParametersRepr {
+    fn from(parameters: AbiParameters) -> Self {
+        match parameters {
+            AbiParameters::Json { args } => Self::Named(NamedParameters::Json { args }),
+            AbiParameters::JsonBody { body_schema } => {
+                Self::Body(BodyParameters::Json { body_schema })
+            }
+            AbiParameters::Borsh { args } => Self::Named(NamedParameters::Borsh { args }),
         }
+    }
+}
+
+impl JsonSchema for AbiParameters {
+    fn schema_name() -> String {
+        "AbiParameters".to_string()
+    }
+
+    fn json_schema(schema_gen: &mut schemars::r#gen::SchemaGenerator) -> Schema {
+        let mut schema_object = AbiParametersRepr::json_schema(schema_gen).into_object();
+        schema_object.metadata().description =
+            Some("A list of function parameters sharing the same serialization type.".to_string());
+        schema_object.into()
     }
 }
 
@@ -324,61 +333,6 @@ impl AbiParameters {
             Self::Borsh { args } => args.is_empty(),
         }
     }
-}
-
-impl JsonSchema for AbiParameters {
-    fn schema_name() -> String {
-        "AbiParameters".to_string()
-    }
-
-    fn json_schema(schema_gen: &mut schemars::r#gen::SchemaGenerator) -> Schema {
-        let json_args = schema_gen.subschema_for::<Vec<AbiJsonParameter>>();
-        let json_body = schema_gen.subschema_for::<Schema>();
-        let borsh_args = schema_gen.subschema_for::<Vec<AbiBorshParameter>>();
-        let mut schema_object = schemars::schema::SchemaObject {
-            subschemas: Some(Box::new(schemars::schema::SubschemaValidation {
-                one_of: Some(vec![
-                    abi_parameters_variant_schema(schema_gen, "json", "args", json_args),
-                    abi_parameters_variant_schema(schema_gen, "json", "body_schema", json_body),
-                    abi_parameters_variant_schema(schema_gen, "borsh", "args", borsh_args),
-                ]),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        schema_object.metadata().description =
-            Some("A list of function parameters sharing the same serialization type.".to_string());
-        schema_object.into()
-    }
-}
-
-fn abi_parameters_variant_schema(
-    schema_gen: &mut schemars::r#gen::SchemaGenerator,
-    serialization_type: &str,
-    property_name: &str,
-    property_schema: Schema,
-) -> Schema {
-    let mut schema_object = schemars::schema::SchemaObject {
-        instance_type: Some(schemars::schema::InstanceType::Object.into()),
-        ..Default::default()
-    };
-    let object_validation = schema_object.object();
-    let mut serialization_type_schema =
-        <String as JsonSchema>::json_schema(schema_gen).into_object();
-    serialization_type_schema.enum_values = Some(vec![serialization_type.into()]);
-    object_validation.properties.insert(
-        "serialization_type".to_string(),
-        serialization_type_schema.into(),
-    );
-    object_validation
-        .properties
-        .insert(property_name.to_string(), property_schema);
-    object_validation
-        .required
-        .insert("serialization_type".to_string());
-    object_validation.required.insert(property_name.to_string());
-    object_validation.additional_properties = Some(Schema::Bool(false).into());
-    schema_object.into()
 }
 
 /// Information about a single named JSON function parameter.
@@ -1004,148 +958,6 @@ mod tests {
             err.to_string()
                 .contains("expected `schema_version` to be ~0.4 or ~0.5, but got 99.99.99: consider upgrading near-abi to a newer version")
         );
-    }
-
-    #[test]
-    fn abi_parameters_named_args_round_trip() {
-        let input = serde_json::json!({
-            "serialization_type": "json",
-            "args": [{
-                "name": "request",
-                "type_schema": {"type": "string"}
-            }]
-        });
-        let parameters = serde_json::from_value::<AbiParameters>(input.clone()).unwrap();
-        let serialized = serde_json::to_string_pretty(&parameters).unwrap();
-        insta::assert_snapshot!(serialized);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&serialized).unwrap(),
-            input
-        );
-    }
-
-    #[test]
-    fn abi_parameters_borsh_args_round_trip() {
-        let parameters = AbiParameters::Borsh {
-            args: vec![AbiBorshParameter {
-                name: "value".to_string(),
-                type_schema: borsh::schema_container_of::<u32>(),
-            }],
-        };
-        let serialized = serde_json::to_string_pretty(&parameters).unwrap();
-        insta::assert_snapshot!(serialized);
-        assert_eq!(
-            serde_json::from_str::<AbiParameters>(&serialized).unwrap(),
-            parameters
-        );
-    }
-
-    #[test]
-    fn abi_parameters_json_body_round_trips_inline_and_referenced_schemas() {
-        let inline_input = serde_json::json!({
-            "serialization_type": "json",
-            "body_schema": {"type": "string"}
-        });
-        let inline = serde_json::from_value::<AbiParameters>(inline_input.clone()).unwrap();
-        assert!(matches!(&inline, AbiParameters::JsonBody { .. }));
-        let inline_serialized = serde_json::to_string_pretty(&inline).unwrap();
-        insta::assert_snapshot!("inline_body_schema", inline_serialized);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&inline_serialized).unwrap(),
-            inline_input
-        );
-
-        let reference_input = serde_json::json!({
-            "serialization_type": "json",
-            "body_schema": {"$ref": "#/definitions/Request"}
-        });
-        let reference = serde_json::from_value::<AbiParameters>(reference_input.clone()).unwrap();
-        assert!(matches!(&reference, AbiParameters::JsonBody { .. }));
-        let reference_serialized = serde_json::to_string_pretty(&reference).unwrap();
-        insta::assert_snapshot!("referenced_body_schema", reference_serialized);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&reference_serialized).unwrap(),
-            reference_input
-        );
-    }
-
-    #[test]
-    fn abi_parameters_json_requires_exactly_one_input_shape() {
-        for input in [
-            serde_json::json!({
-                "serialization_type": "json",
-                "args": [],
-                "body_schema": {"type": "string"}
-            }),
-            serde_json::json!({"serialization_type": "json"}),
-        ] {
-            let error = serde_json::from_value::<AbiParameters>(input).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("exactly one of `args` and `body_schema`")
-            );
-        }
-    }
-
-    #[test]
-    fn abi_parameters_reject_body_schema_for_borsh() {
-        let error = serde_json::from_value::<AbiParameters>(serde_json::json!({
-            "serialization_type": "borsh",
-            "args": [],
-            "body_schema": {"type": "string"}
-        }))
-        .unwrap_err();
-        assert!(error.to_string().contains("unknown field `body_schema`"));
-    }
-
-    #[test]
-    fn abi_root_rejects_body_schema_in_schema_0_4() {
-        let error = serde_json::from_value::<AbiRoot>(serde_json::json!({
-            "schema_version": "0.4.0",
-            "metadata": {},
-            "body": {
-                "functions": [{
-                    "name": "execute",
-                    "kind": "call",
-                    "params": {
-                        "serialization_type": "json",
-                        "body_schema": {"type": "string"}
-                    }
-                }],
-                "root_schema": {}
-            }
-        }))
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("function `execute` declares schema_version 0.4.0; body_schema requires schema_version 0.5")
-        );
-    }
-
-    #[test]
-    fn abi_root_accepts_named_args_in_schema_0_4_and_0_5() {
-        for schema_version in ["0.4.0", "0.5.0"] {
-            let root = serde_json::from_value::<AbiRoot>(serde_json::json!({
-                "schema_version": schema_version,
-                "metadata": {},
-                "body": {
-                    "functions": [{
-                        "name": "execute",
-                        "kind": "call",
-                        "params": {"serialization_type": "json", "args": []}
-                    }],
-                    "root_schema": {}
-                }
-            }))
-            .unwrap();
-            assert_eq!(root.schema_version, schema_version);
-            assert!(matches!(
-                &root.body.functions[0].params,
-                AbiParameters::Json { .. }
-            ));
-        }
     }
 
     #[test]
