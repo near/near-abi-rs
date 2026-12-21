@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.6](https://github.com/near/near-abi-rs/compare/near-abi-v0.4.5...near-abi-v0.4.6) - 2026-12-21
+
+### Other
+
+- extend the range of supported borsh versions to include 1.9.x ([#46](https://github.com/near/near-abi-rs/pull/46))
+
 ## [0.4.5](https://github.com/near/near-abi-rs/compare/near-abi-v0.4.4...near-abi-v0.4.5) - 2026-09-07
 
 ### Other
